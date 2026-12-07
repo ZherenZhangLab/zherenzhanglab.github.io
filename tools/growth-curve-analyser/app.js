@@ -3,7 +3,8 @@ import { PLATE_LAYOUTS, createPlateMap, resizePlateMap, assignPlateMetadata, cle
 import { validateBlankCorrection, generateProcessedMeasurements, processedMeasurementsToCsv } from "./processing.js";
 import { defaultExperimentName, sanitizeExperimentName, buildDataFilename, buildMetadataTemplateFilename, buildPlotFilename, buildParameterFilename } from "./naming.js";
 import { summarizeProcessedMeasurements, summaryToCsv } from "./summary.js";
-import { eligibleParameterMeasurements, summarizeParameters, parameterMethodsSentences, parameterMethodsText, rowsToCsv, REPLICATE_PARAMETER_FIELDS, SUMMARY_PARAMETER_FIELDS, PARAMETER_SETTINGS } from "./parameters-core.js";
+import { eligibleParameterMeasurements, summarizeParameters, parameterMethodsSentences, parameterMethodsText, rowsToCsv, REPLICATE_PARAMETER_FIELDS, SUMMARY_PARAMETER_FIELDS, PARAMETER_SETTINGS, ADDITIONAL_PARAMETER_DEFINITIONS } from "./parameters-core.js";
+import { growthCurveAnnotations } from "./growth-annotations.js";
 import { runGcplyrParameters } from "./parameters-webr.js";
 import { WEBR_VERSION, GCPLYR_VERSION, GCPLYR_CITATION, GCPLYR_ARTIFACT_SHA256 } from "./webr-gcplyr-config.js";
 
@@ -332,6 +333,16 @@ async function renderGrowthPlot() {
 
   const yTitle = state.result?.summary?.unit === "unknown" ? "Measurement" : state.result.summary.unit;
   const layout={paper_bgcolor:"#141b26",plot_bgcolor:"#0e141d",font:{family:"Space Grotesk, sans-serif",color:"#d4dae3"},margin:{l:70,r:25,t:35,b:60},xaxis:{title:"Time (h)",gridcolor:"#1f2a38",zerolinecolor:"#1f2a38"},yaxis:{title:yTitle,type:$("#plot-y-axis").value,gridcolor:"#1f2a38",zerolinecolor:"#1f2a38"},legend:{orientation:"h",y:-.22},hovermode:"closest"};
+  const annotations = growthCurveAnnotations(rows, state.parameterRows, colors, {
+    showMaxGrowth: $("#annotate-max-growth").checked,
+    showMaxBiomass: $("#annotate-max-biomass").checked,
+    showWindow: $("#annotate-exponential-window").checked, valueField
+  });
+  traces.push(...annotations.traces);
+  layout.shapes = annotations.shapes;
+  $("#plot-annotation-note").textContent = state.parameterRows.length
+    ? "Per-well annotations use corrected-data analysis times, including when raw OD or means are displayed. Circles: maximum growth rate; diamonds: maximum biomass. Shading: operational exponential growth estimate."
+    : "Run parameter analysis to make per-well annotations available. The exponential growth window is an operational estimate.";
   await Plotly.react("growth-plot",traces,layout,{responsive:true,displaylogo:false,scrollZoom:true,modeBarButtonsToRemove:["select2d","lasso2d"]});
   const nonPositive = $("#plot-y-axis").value==="log" ? rows.filter(row=>!(row[valueField]>0)).length : 0;
   $("#plot-status").textContent = traces.length ? (nonPositive ? nonPositive+" non-positive values are hidden on the log axis." : summary.length+" summary points; hover to inspect n and uncertainty.") : "No curves match the selected filters.";
@@ -373,20 +384,45 @@ function openParameterPanel() {
   const eligible = eligibleParameterMeasurements(state.processedMeasurements);
   const curves = new Set(eligible.map(row => row.well));
   $("#parameter-eligibility").textContent = curves.size + " eligible sample/control replicate curves · " + eligible.length.toLocaleString() + " measurements. Blank and unused wells are excluded.";
-  $("#parameter-methods-text").innerHTML = parameterMethodsSentences().map(sentence => "<li>" + escapeHtml(sentence) + "</li>").join("");
+  renderParameterMethods();
   $("#parameter-citation").textContent = "Citation: " + GCPLYR_CITATION;
   $("#parameter-engine-version").textContent = "gcplyr " + GCPLYR_VERSION + " in webR " + WEBR_VERSION;
+  resetParameterStages();
+  window.scrollTo({top:0,behavior:"smooth"});
+}
+
+function exponentialThreshold() {
+  return Number($("#exponential-threshold").value) / 100;
+}
+
+function growthOptions() {
+  return {
+    windowWidthN: Number($("#growth-window-size").value),
+    minOdEnabled: $("#minimum-od-enabled").checked,
+    minOdThreshold: Number($("#minimum-od-threshold").value)
+  };
+}
+
+function analysisControls() {
+  return ["#growth-window-size", "#minimum-od-enabled", "#minimum-od-threshold", "#exponential-threshold"].map(selector => $(selector));
+}
+
+function renderParameterMethods() {
+  const valid = analysisControls().every(control => control.checkValidity());
+  $("#copy-methods").disabled = !valid;
+  if (!valid) return;
+  const options = growthOptions();
+  $("#parameter-methods-text").innerHTML = parameterMethodsSentences(GCPLYR_VERSION, exponentialThreshold(), options).map(sentence => "<li>" + escapeHtml(sentence) + "</li>").join("");
   $("#parameter-settings").innerHTML = [
     ["Input", PARAMETER_SETTINGS.input],
     ["Smoothing", PARAMETER_SETTINGS.smoothing],
-    ["Growth rate", PARAMETER_SETTINGS.derivative],
-    ["Lag time", PARAMETER_SETTINGS.lagTime],
+    ["Growth rate", PARAMETER_SETTINGS.derivative.replace("window_width_n = 5", "window_width_n = " + options.windowWidthN)],
+    ["Lag time", PARAMETER_SETTINGS.lagTime.replace("5-point", options.windowWidthN + "-point") + (options.minOdEnabled ? "; same OD-eligible maximum" : "")],
+    ["Minimum OD eligibility", options.minOdEnabled ? "corrected OD > " + options.minOdThreshold + "; applied after regression to maximum and growth window" : "Disabled; no minimum positive OD cutoff"],
     ["Max OD", PARAMETER_SETTINGS.maximum],
     ["AUC", PARAMETER_SETTINGS.auc],
     ["Package pin", "gcplyr " + GCPLYR_VERSION + " artifact · SHA-256 " + GCPLYR_ARTIFACT_SHA256.slice(0, 12) + "…"]
   ].map(([label,value]) => '<div><dt>' + escapeHtml(label) + '</dt><dd>' + escapeHtml(value) + '</dd></div>').join("");
-  resetParameterStages();
-  window.scrollTo({top:0,behavior:"smooth"});
 }
 
 function renderParameterResults() {
@@ -396,7 +432,8 @@ function renderParameterResults() {
   $("#parameter-result-note").textContent = completed + " curves completed" + (warned.length ? "; " + warned.length + " have QC warnings" : "") + (failed.length ? "; " + failed.length + " returned errors" : "") + ". Warning curves remain included in parameter summaries.";
   $("#parameter-replicate-body").innerHTML = state.parameterRows.map(row => '<tr class="' + (row.analysis_status === "error" ? "parameter-error-row" : row.analysis_status === "warning" ? "parameter-warning-row" : "") + '">' +
     ["well","strain","condition","replicate_id","role"].map(field => '<td>' + escapeHtml(row[field]) + '</td>').join("") +
-    '<td>' + parameterValue(row.max_growth_rate_per_h) + '</td><td>' + parameterValue(row.doubling_time_h) + '</td><td>' + parameterValue(row.lag_time_h) + '</td><td>' + parameterValue(row.max_od) + '</td><td>' + parameterValue(row.auc_od_h) + '</td><td>' + escapeHtml(row.analysis_status) + (row.analysis_message ? ': ' + escapeHtml(row.analysis_message) : "") + '</td></tr>'
+    '<td>' + parameterValue(row.max_growth_rate_per_h) + '</td><td>' + parameterValue(row.doubling_time_h) + '</td><td>' + parameterValue(row.lag_time_h) + '</td><td>' + parameterValue(row.max_od) + '</td><td>' + parameterValue(row.auc_od_h) + '</td><td>' + escapeHtml(row.analysis_status) + (row.analysis_message ? ': ' + escapeHtml(row.analysis_message) : "") + '</td>' +
+    ADDITIONAL_PARAMETER_DEFINITIONS.map(parameter => '<td>' + (Number.isFinite(row[parameter.key]) ? parameterValue(row[parameter.key]) : "NA") + '</td>').join("") + '</tr>'
   ).join("");
   $("#parameter-summary-body").innerHTML = state.parameterSummary.map(row => '<tr>' +
     ["strain","condition","parameter","unit"].map(field => '<td>' + escapeHtml(row[field]) + '</td>').join("") +
@@ -406,13 +443,17 @@ function renderParameterResults() {
 }
 
 async function runParameterAnalysis() {
+  const controls = analysisControls();
+  if (!controls.every(control => control.reportValidity())) return;
+  const options = { ...growthOptions(), exponentialThreshold: exponentialThreshold() };
   const button = $("#run-parameters");
   button.disabled = true;
+  controls.forEach(control => { control.disabled = true; });
   button.textContent = "Running gcplyr analysis…";
   invalidateParameterResults();
   resetParameterStages();
   try {
-    const result = await runGcplyrParameters(state.processedMeasurements, setParameterStage);
+    const result = await runGcplyrParameters(state.processedMeasurements, setParameterStage, options);
     state.parameterRows = result.rows;
     state.parameterSummary = summarizeParameters(result.rows);
     renderParameterResults();
@@ -423,12 +464,15 @@ async function runParameterAnalysis() {
     $("#parameter-error").hidden = false;
   } finally {
     button.disabled = false;
+    controls.forEach(control => { control.disabled = false; });
+    $("#minimum-od-threshold").disabled = !$("#minimum-od-enabled").checked;
     button.textContent = "Run gcplyr parameter analysis";
   }
 }
 
 async function copyMethodsText() {
-  const text = parameterMethodsText();
+  if (!analysisControls().every(control => control.reportValidity())) return;
+  const text = parameterMethodsText(GCPLYR_VERSION, exponentialThreshold(), growthOptions());
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -546,7 +590,11 @@ async function exportTransparentPlot(format, width, height) {
 $("#export-plot-png").addEventListener("click", () => exportTransparentPlot("png", 1400, 900));
 $("#export-plot-svg").addEventListener("click", () => exportTransparentPlot("svg", 1200, 800));
 $("#continue-to-parameters").addEventListener("click", openParameterPanel);
-$("#back-to-plot").addEventListener("click",()=>{$("#parameter-panel").hidden=true;$("#plot-panel").hidden=false;setWorkflowStep("plot");});
+$("#back-to-plot").addEventListener("click",()=>{$("#parameter-panel").hidden=true;$("#plot-panel").hidden=false;setWorkflowStep("plot");renderGrowthPlot();});
+analysisControls().forEach(control => control.addEventListener("input", () => {
+  $("#minimum-od-threshold").disabled = !$("#minimum-od-enabled").checked;
+  invalidateParameterResults(); renderParameterMethods();
+}));
 $("#run-parameters").addEventListener("click", runParameterAnalysis);
 $("#download-parameter-replicates").addEventListener("click",()=>downloadText(rowsToCsv(state.parameterRows,REPLICATE_PARAMETER_FIELDS),buildParameterFilename(state.experimentName,"replicates")));
 $("#download-parameter-summary").addEventListener("click",()=>downloadText(rowsToCsv(state.parameterSummary,SUMMARY_PARAMETER_FIELDS),buildParameterFilename(state.experimentName,"summary")));

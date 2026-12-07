@@ -2,7 +2,7 @@ import {
   WEBR_MODULE_URL, WEBR_VERSION, GCPLYR_VERSION, WEBR_PACKAGE_REPOSITORY,
   GCPLYR_ARTIFACT_URL, GCPLYR_ARTIFACT_SHA256, GCPLYR_RUNTIME_DEPENDENCIES
 } from "./webr-gcplyr-config.js";
-import { eligibleParameterMeasurements, parameterInputToCsv, gcplyrParameterScript, parseParameterCsv } from "./parameters-core.js";
+import { eligibleParameterMeasurements, parameterInputToCsv, gcplyrParameterScript, parseParameterCsv, PARAMETER_SETTINGS, validateExponentialThreshold, validateGrowthOptions, analysisSettingsMetadata } from "./parameters-core.js";
 
 let runtimePromise;
 
@@ -87,17 +87,20 @@ async function getRuntime(onStage) {
   return runtime;
 }
 
-export async function runGcplyrParameters(processedMeasurements, onStage = () => {}) {
+export async function runGcplyrParameters(processedMeasurements, onStage = () => {}, { exponentialThreshold = PARAMETER_SETTINGS.exponentialThreshold, ...growthOptions } = {}) {
+  validateExponentialThreshold(exponentialThreshold);
+  const settings = validateGrowthOptions(growthOptions);
   const eligible = eligibleParameterMeasurements(processedMeasurements);
   if (!eligible.length) throw new Error("No eligible sample or control measurements are available for parameter analysis.");
   const webR = await getRuntime(onStage);
   onStage("data", "loading", "Copying processed measurements into browser-side R memory");
-  await webR.FS.writeFile("/tmp/processed_measurements.csv", new TextEncoder().encode(parameterInputToCsv(eligible)));
+  await webR.FS.writeFile("/tmp/processed_measurements.csv", new TextEncoder().encode(parameterInputToCsv(eligible, processedMeasurements)));
   onStage("data", "done", `${eligible.length.toLocaleString()} rows · no upload`);
   onStage("analysis", "loading", "Calculating replicate-level growth parameters");
-  await webR.evalRVoid(gcplyrParameterScript());
+  await webR.evalRVoid(gcplyrParameterScript(GCPLYR_VERSION, exponentialThreshold, settings));
   const bytes = await webR.FS.readFile("/tmp/gcplyr_parameter_results.csv");
-  const rows = parseParameterCsv(new TextDecoder().decode(bytes));
+  const metadata = analysisSettingsMetadata({ ...settings, exponentialThreshold });
+  const rows = parseParameterCsv(new TextDecoder().decode(bytes)).map(row => ({ ...row, ...metadata }));
   onStage("analysis", "done", `${rows.length} replicate curves analysed`);
   return { rows, eligibleMeasurements: eligible.length, gcplyrVersion: GCPLYR_VERSION, webRVersion: WEBR_VERSION };
 }
